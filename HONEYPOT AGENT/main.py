@@ -7,10 +7,10 @@ import os
 import re
 import random
 from datetime import datetime
-from typing import Optional, List
-from fastapi import FastAPI, HTTPException, Header, Depends
+from typing import Optional, List, Any, Dict
+from fastapi import FastAPI, HTTPException, Header, Depends, Request
 from fastapi.middleware.cors import CORSMiddleware
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 from dotenv import load_dotenv
 
 load_dotenv()
@@ -33,21 +33,30 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
-# ==================== Pydantic Models (Input) ====================
+# ==================== Pydantic Models (Input) - FLEXIBLE ====================
 class Message(BaseModel):
-    sender: str
+    sender: Optional[str] = "scammer"
     text: str
     timestamp: Optional[str] = None
+    
+    class Config:
+        extra = "allow"
 
 class Metadata(BaseModel):
     channel: Optional[str] = "SMS"
     language: Optional[str] = "English"
     locale: Optional[str] = "IN"
+    
+    class Config:
+        extra = "allow"
 
 class ConversationInput(BaseModel):
     message: Message
-    conversationHistory: Optional[List[Message]] = []
+    conversationHistory: Optional[List[Message]] = Field(default_factory=list)
     metadata: Optional[Metadata] = None
+    
+    class Config:
+        extra = "allow"
 
 # ==================== Pydantic Models (Output) ====================
 class EngagementMetrics(BaseModel):
@@ -267,7 +276,6 @@ def generate_agent_response(text: str, history: List[Message] = None) -> str:
     """Generate believable persona response."""
     normalized = text.lower()
     
-    # Determine context from message
     if any(w in normalized for w in ["suspend", "block", "close", "deactivate", "frozen"]):
         responses = PERSONA_RESPONSES["account_issue"]
     elif any(w in normalized for w in ["kyc", "verify", "update", "aadhaar", "pan"]):
@@ -287,7 +295,6 @@ def generate_agent_response(text: str, history: List[Message] = None) -> str:
     
     response = random.choice(responses)
     
-    # Add trust building or stalling randomly for longer engagement
     if random.random() < 0.25:
         response = random.choice(PERSONA_RESPONSES["stalling"]) + " " + response
     if random.random() < 0.2:
@@ -301,9 +308,8 @@ def calculate_engagement(history: List[Message] = None) -> EngagementMetrics:
     if not history or len(history) == 0:
         return EngagementMetrics(engagementDurationSeconds=0, totalMessagesExchanged=1)
     
-    total_messages = len(history) + 1  # +1 for current message
+    total_messages = len(history) + 1
     
-    # Calculate duration from timestamps if available
     try:
         timestamps = [m.timestamp for m in history if m.timestamp]
         if len(timestamps) >= 2:
@@ -311,7 +317,7 @@ def calculate_engagement(history: List[Message] = None) -> EngagementMetrics:
             last = datetime.fromisoformat(timestamps[-1].replace('Z', '+00:00'))
             duration = int((last - first).total_seconds())
         else:
-            duration = total_messages * 30  # Estimate 30 seconds per message
+            duration = total_messages * 30
     except:
         duration = total_messages * 30
     
@@ -347,48 +353,45 @@ async def verify_api_key(x_api_key: Optional[str] = Header(None)):
         raise HTTPException(status_code=403, detail="Invalid API key")
     return x_api_key
 
-# ==================== Endpoints ====================
-@app.get("/")
-async def root():
-    return {
-        "status": "online",
-        "service": "SENTINEL Agentic Honeypot",
-        "version": "3.0.0",
-        "endpoint": "/analyze-message",
-    }
-
-@app.get("/health")
-async def health():
-    return {"status": "healthy"}
-
-@app.post("/analyze-message", response_model=HoneypotResponse)
-async def analyze_message(
-    input_data: ConversationInput,
-    api_key: str = Depends(verify_api_key)
-):
-    """
-    Analyze scam message, engage with AI agent, and extract intelligence.
-    Supports multi-turn conversations via conversationHistory.
-    """
-    message_text = input_data.message.text.strip()
-    history = input_data.conversationHistory or []
+# ==================== Core Processing ====================
+def process_request(data: dict) -> HoneypotResponse:
+    """Process any request format and return response."""
+    
+    # Extract message text from various possible formats
+    message_text = ""
+    history = []
+    
+    if "message" in data:
+        msg = data["message"]
+        if isinstance(msg, dict):
+            message_text = msg.get("text", "")
+        elif isinstance(msg, str):
+            message_text = msg
+    elif "text" in data:
+        message_text = data["text"]
+    
+    # Extract conversation history
+    if "conversationHistory" in data:
+        raw_history = data.get("conversationHistory", [])
+        if raw_history:
+            for item in raw_history:
+                if isinstance(item, dict):
+                    history.append(Message(
+                        sender=item.get("sender", "scammer"),
+                        text=item.get("text", ""),
+                        timestamp=item.get("timestamp")
+                    ))
+    
+    message_text = message_text.strip() if message_text else ""
     
     if not message_text:
         raise HTTPException(status_code=400, detail="Message text cannot be empty")
     
-    # Detect scam
+    # Process
     detection = detect_scam(message_text, history)
-    
-    # Extract intelligence from all messages
     extracted = extract_intelligence(message_text, history)
-    
-    # Generate agent response (engage scammer)
     agent_response = generate_agent_response(message_text, history)
-    
-    # Calculate engagement metrics
     metrics = calculate_engagement(history)
-    
-    # Generate agent notes
     notes = generate_agent_notes(detection, extracted)
     
     return HoneypotResponse(
@@ -400,14 +403,56 @@ async def analyze_message(
         agentNotes=notes,
     )
 
-# Alias endpoint for /analyze
-@app.post("/analyze", response_model=HoneypotResponse)
-async def analyze_alias(
-    input_data: ConversationInput,
-    api_key: str = Depends(verify_api_key)
+# ==================== Endpoints ====================
+@app.get("/")
+async def root():
+    return {
+        "status": "online",
+        "service": "SENTINEL Agentic Honeypot",
+        "version": "3.0.0",
+        "endpoints": ["/analyze", "/analyze-message"],
+    }
+
+@app.get("/health")
+async def health():
+    return {"status": "healthy"}
+
+@app.post("/analyze")
+async def analyze(
+    request: Request,
+    x_api_key: Optional[str] = Header(None)
 ):
-    """Alias for /analyze-message endpoint."""
-    return await analyze_message(input_data, api_key)
+    """Primary endpoint - accepts flexible JSON input."""
+    # Verify API key
+    if not x_api_key:
+        raise HTTPException(status_code=401, detail="Missing x-api-key header")
+    if x_api_key != API_KEY:
+        raise HTTPException(status_code=403, detail="Invalid API key")
+    
+    try:
+        data = await request.json()
+    except:
+        raise HTTPException(status_code=400, detail="Invalid JSON body")
+    
+    return process_request(data)
+
+@app.post("/analyze-message")
+async def analyze_message(
+    request: Request,
+    x_api_key: Optional[str] = Header(None)
+):
+    """Alias endpoint - same as /analyze."""
+    if not x_api_key:
+        raise HTTPException(status_code=401, detail="Missing x-api-key header")
+    if x_api_key != API_KEY:
+        raise HTTPException(status_code=403, detail="Invalid API key")
+    
+    try:
+        data = await request.json()
+    except:
+        raise HTTPException(status_code=400, detail="Invalid JSON body")
+    
+    return process_request(data)
 
 # ==================== Run ====================
 if __name__ == "__main__":
